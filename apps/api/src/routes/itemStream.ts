@@ -35,31 +35,54 @@ app.get('/:id', async (c) => {
   await getItem(m.workspace_id, user.id, id);
 
   return streamSSE(c, async (stream) => {
+    // Resolves when the client is gone. stream.onAbort alone is not enough:
+    // on Node it only fires when @hono/node-server cancels the body, and
+    // before 2.1.8 that never happened if the client disconnected while the
+    // auth/getItem queries above were still running. The request
+    // signal is aborted on disconnect in every case, so watch it as well.
+    const signal = c.req.raw.signal;
+    const disconnected = new Promise<void>((resolve) => {
+      stream.onAbort(resolve);
+      if (signal.aborted) resolve();
+      else signal.addEventListener('abort', () => resolve(), { once: true });
+    });
+
+    // Writes that have not been flushed to the socket yet. Writes are
+    // fire-and-forget, so a client that stops reading would otherwise make
+    // them queue up in memory forever.
+    let unflushed = 0;
+    const send = (message: { event: string; data: string }) => {
+      unflushed++;
+      void stream.writeSSE(message).finally(() => {
+        unflushed--;
+      });
+    };
+
     // Initial event so the client knows the connection is live.
-    await stream.writeSSE({ event: 'ready', data: JSON.stringify({ at: Date.now() }) });
+    send({ event: 'ready', data: JSON.stringify({ at: Date.now() }) });
 
     // Pipe item changes from the in-memory pub/sub into the response stream.
-    // Fire-and-forget writes — writeSSE returns a promise we don't need to
-    // await here; backpressure isn't a concern at this event rate.
     const unsub = subscribeToItem(id, (event) => {
-      void stream.writeSSE({ event: 'change', data: JSON.stringify(event) });
+      send({ event: 'change', data: JSON.stringify(event) });
     });
 
     // Heartbeat to prevent proxy-side idle timeouts (Vite/Amplify/Traefik
-    // close idle TCP after ~30-60s). A comment line keeps the stream alive
-    // without showing up as an event to the client.
+    // close idle TCP after ~30-60s). If the previous writes still have not
+    // reached the socket a full interval later, the client is not reading:
+    // drop the stream (EventSource reconnects on its own).
     const heartbeat = setInterval(() => {
-      void stream.writeSSE({ data: '', event: 'ping' });
+      if (unflushed > 0) {
+        stream.abort();
+        return;
+      }
+      send({ data: '', event: 'ping' });
     }, 15_000);
 
-    // Hold the callback open until the client disconnects. onAbort fires when
-    // the browser closes the EventSource (navigation, tab close, page reload).
-    await new Promise<void>((resolve) => {
-      stream.onAbort(() => resolve());
-    });
+    await disconnected;
 
     clearInterval(heartbeat);
     unsub();
+    stream.abort();
   });
 });
 

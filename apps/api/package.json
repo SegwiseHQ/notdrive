@@ -20,7 +20,7 @@
     "jobs:run": "tsx src/jobs/cli.ts"
   },
   "dependencies": {
-    "@hono/node-server": "2.0.12",
+    "@hono/node-server": "2.1.11",
     "@hono/zod-validator": "0.4.2",
     "@notdrive/shared": "workspace:*",
     "adm-zip": "0.6.0",
